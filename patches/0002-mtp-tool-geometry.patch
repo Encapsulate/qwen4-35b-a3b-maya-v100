@@ -1,0 +1,82 @@
+diff --git a/tools/mtp_from_gguf.py b/tools/mtp_from_gguf.py
+index c79b16ee..10b94601 100644
+--- a/tools/mtp_from_gguf.py
++++ b/tools/mtp_from_gguf.py
+@@ -85,9 +85,32 @@ def main() -> int:
+         return 2
+     b = blocks - nextn
+     tens = {t.name: t for t in r.tensors}
++    # The geometry comes from the model, not from the canonical Qwen3.8 numbers: the Qwen4-35B variant is
++    # 2048 / 512 / 256 experts / 4 streams, and a drafter built with the wrong widths loads and then drafts
++    # nonsense (every draft is verified, so it would only be slow - but silently).
++    global H, FF, NE, HC
++    H, FF, NE, HC = kv("embedding_length"), kv("expert_feed_forward_length"), kv("expert_count"), kv("hyper_connection.count")
++    if not all((H, FF, NE, HC)):
++        print(f"{a.gguf}: the geometry is not in the metadata (H={H} FF={FF} NE={NE} HC={HC})")
++        return 2
++    hc_lr = kv("hyper_connection.low_rank")
+ 
+     def f32(name: str) -> np.ndarray:
+-        t = tens[f"blk.{b}.{name}"]
++        key = f"blk.{b}.{name}"
++        if key not in tens:
++            # Qwen4 ships the hyper-connection mixes FUSED along ne1 (hc_*_down_inject); the drafter wants the
++            # two parts under their own names, and the split is byte-aligned because ne0 is the block axis.
++            for suffix, part in (("_down.weight", "down"), ("_inject.weight", "inject")):
++                if name.startswith("hc_") and name.endswith(suffix):
++                    stem = name[: -len(suffix)]
++                    fused = tens.get(f"blk.{b}.{stem}_down_inject.weight")
++                    if fused is None or not hc_lr:
++                        break
++                    rows = np.asarray(dequantize(np.asarray(fused.data), fused.tensor_type), dtype=np.float32).reshape(
++                        [int(x) for x in reversed(fused.shape)])
++                    return rows[:hc_lr] if part == "down" else rows[hc_lr:hc_lr + HC]
++            raise KeyError(f"{a.gguf}: no tensor blk.{b}.{name}")
++        t = tens[key]
+         return np.asarray(dequantize(np.asarray(t.data), t.tensor_type), dtype=np.float32).reshape(
+             [int(x) for x in reversed(t.shape)])
+ 
+@@ -103,7 +126,7 @@ def main() -> int:
+             d = dequantize(raw[2][e], down_t.tensor_type).reshape(H, FF)
+             gu = q2_0(np.concatenate([g, u], axis=0)).reshape(2 * FF, H // 64 * 18)
+             dn = q2_0(d).reshape(H, FF // 64 * 18)
+-            f.write(blob_of(gu, dn))
++            f.write(blob_of(gu, dn, H, FF))
+             if (e + 1) % 128 == 0:
+                 print(f"  experts {e + 1}/{NE} ({time.time() - t0:.0f} s)", flush=True)
+     (out / "experts.bin.tmp").replace(out / "experts.bin")
+diff --git a/tools/mtp_rt.py b/tools/mtp_rt.py
+index 46e06d45..a18d4339 100644
+--- a/tools/mtp_rt.py
++++ b/tools/mtp_rt.py
+@@ -45,16 +45,23 @@ def q8_0(x: np.ndarray) -> bytes:
+     return out.tobytes()
+ 
+ 
+-def blob_of(gu: np.ndarray, dn: np.ndarray) -> bytes:
+-    """gu: (1280, 720) Q2_0 rows (gate rows 0..639, up rows 640..1279); dn: (2560, 180)."""
+-    gub = gu.reshape(2 * FF, H // 64, 18)
++def blob_of(gu: np.ndarray, dn: np.ndarray, h: int | None = None, ff: int | None = None) -> bytes:
++    """gu: (2*ff, h/64*18) Q2_0 rows (gate rows first, then up); dn: (h, ff/64*18).
++
++    h and ff default to this module's canonical Qwen3.8 numbers; a caller building another geometry (the
++    Qwen4-35B variant: 2048 / 512) passes its own, and the blob keeps the same layout - gate/up rows
++    interleaved, codes then scales - because the drafter reads it by the model's own widths."""
++    h = H if h is None else h
++    ff = FF if ff is None else ff
++    gub = gu.reshape(2 * ff, h // 64, 18)
+     inter = np.empty_like(gub)
+-    inter[0::2] = gub[:FF]
+-    inter[1::2] = gub[FF:]
+-    dnb = dn.reshape(H, FF // 64, 18)
++    inter[0::2] = gub[:ff]
++    inter[1::2] = gub[ff:]
++    dnb = dn.reshape(h, ff // 64, 18)
+     parts = [inter[:, :, 2:].tobytes(), dnb[:, :, 2:].tobytes(), inter[:, :, :2].tobytes(), dnb[:, :, :2].tobytes()]
+     out = b"".join(parts)
+-    assert len(out) == BLOB, len(out)
++    expected = 3 * (h * ff // 64) * 18
++    assert len(out) == expected, (len(out), expected)
+     return out
+ 
+ 
