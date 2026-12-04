@@ -14,8 +14,8 @@ Status: **works for text generation.** MTP drafting works in the CLI path and cr
 | Engine | Project Maya, PR [#1539](https://github.com/mw00/project-maya/pull/1539) (`-DMAYA_QWEN_VARIANT_35B=ON`) |
 | GPU | 1× V100-SXM2 32 GB, 31.6 GiB resident |
 | Host | 2× Xeon E5-2680 v4, 512 GB DDR4 ECC, NVMe |
-| Context | 32,768 (KV int8) |
-| Decode | **33–35 tok/s** (greedy, `--spec 2`) |
+| Context | 20,480 with MTP drafting, 32,768 without (KV int8) |
+| Decode | **47.6 tok/s** with the MTP drafter at 20K, **33–35 tok/s** without |
 | Prefill | **15–17 tok/s** on short prompts, cold |
 | Load | ~60–90 s (31.9 GiB expert arena at 2.8–4.4 GiB/s) |
 
@@ -106,12 +106,21 @@ the PR checkout — the tokenizer there knows the `qwen4` pre-tokenizer, which o
 
 ## Known issues
 
-1. **MTP drafting crashes in the serve path.** The drafter builds
-   (`tools/mtp_from_gguf.py --gguf mtp-Qwen4-35B-A3B-Heretic-Q8_0.gguf --out pack/mtp`, after the
-   geometry patch in `patches/`) and works in the CLI path — 35.3 tok/s vs 33.0, same tokens. Through
-   `serve/server.py` every request dies with `mtp draft: an illegal memory access was encountered`.
-   The drafter's runtime (`src/core/mtp.cpp` and its grouped kernels) still assumes the canonical
-   512-expert tier. This is an engine port, not a flag.
+1. **MTP drafting faults above ~20K cells.** The drafter builds (after the geometry patch in
+   `patches/`) and works: **47.6 tok/s** decode through the OpenAI API at 20,480 context versus 33
+   without, 97 % expert-cache hit. But it dies with `mtp draft: an illegal memory access was
+   encountered` once the session capacity passes ~20,480 cells:
+
+   | `--max-context` | 4096 | 8192 | 16384 | 18432 | 20480 | 24576 | 32768 |
+   |---|---|---|---|---|---|---|---|
+   | `--mtp` | ok | ok | ok | ok | ok | **fault** | **fault** |
+
+   Ruled out as the cause: VRAM headroom (still faults with 2.3 GiB free, `--vram-reserve-mib 2500`),
+   KV format (int8 and fp16), the prefill chunk (256 and 1024), cache lending
+   (`--no-prefill-borrow`), and the drafter's own attention window (`--mtp-window 16384`). The fault
+   tracks cell capacity alone, so the round graph is addressing a buffer sized for a shorter session.
+   Until that is understood the engine refuses the drafter above 20480 cells and says so, rather than
+   crashing mid-answer — commit `5e8872f8` on the `qwen4-mtp-tool-geometry` branch.
 2. **`reasoning_effort` vocabulary.** `serve/frontend.py` rewrites the canonical level through
    Qwen3.8's words (`high → medium`), and Qwen4's template only knows `low / high / xhigh / off`, so any
    request at `high` returns 400 `Unexpected reasoning effort medium`. Reported upstream as
